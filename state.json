@@ -316,7 +316,7 @@
  "pending": [],
  "fails": {
   "NAS100": 0,
-  "XAUUSD": 0,
+  "XAUUSD": 1,
   "EURUSD": 0,
   "GBPUSD": 0,
   "USDCAD": 0,
