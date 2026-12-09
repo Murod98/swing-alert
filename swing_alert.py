@@ -31,7 +31,7 @@ CHAT_IDS = [x.strip() for x in (os.getenv("TG_CHAT_ID") or "").split(",") if x.s
 
 PAIRS = {
     "NAS100": "NQ=F",
-    "XAUUSD": "XAUUSD=X",
+    "XAUUSD": "GC=F",
     "EURUSD": "EURUSD=X",
     "GBPUSD": "GBPUSD=X",
     "USDCAD": "USDCAD=X",
