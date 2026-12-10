@@ -316,23 +316,11 @@
   "NAS100": "sell",
   "XAUUSD": "buy",
   "EURUSD": "sell",
-  "GBPUSD": "buy",
+  "GBPUSD": "sell",
   "USDCAD": "buy",
   "USDJPY": "buy"
  },
  "pending": [
-  {
-   "key": "GBPUSD|H4|OB|bull|2026-12-04 14:00:00+00:00",
-   "sym": "GBPUSD",
-   "tf": "H4",
-   "what": "FVG+OB",
-   "kind": "bull",
-   "lo": 1.2923903465270996,
-   "hi": 1.2976564168930054,
-   "h4atr": 0.002144498484475272,
-   "t0": "2026-12-09T18:00:00+00:00",
-   "exp": "2026-12-12T19:21:13.761066+00:00"
-  },
   {
    "key": "USDCAD|H4|OB|bull|2026-12-07 18:00:00+00:00",
    "sym": "USDCAD",
