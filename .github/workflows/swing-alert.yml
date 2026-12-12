@@ -25,6 +25,7 @@ jobs:
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          DATABENTO_API_KEY: ${{ secrets.DATABENTO_API_KEY }}
       - name: Save state
         if: always()
         run: |
