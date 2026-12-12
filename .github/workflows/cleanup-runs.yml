@@ -1,0 +1,30 @@
+name: cleanup-runs
+
+on:
+  schedule:
+    - cron: "0 3 * * *"   # har kuni 03:00 UTC
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 7 kundan eski runlarni o'chirish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          cutoff=$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)
+          echo "Cutoff: $cutoff"
+          ids=$(gh api --paginate -X GET "repos/$REPO/actions/runs" \
+                -f per_page=100 -f created="<$cutoff" \
+                --jq '.workflow_runs[].id')
+          count=$(echo "$ids" | grep -c . || true)
+          echo "O'chiriladigan runlar: $count"
+          for id in $ids; do
+            gh api -X DELETE "repos/$REPO/actions/runs/$id" || true
+          done
