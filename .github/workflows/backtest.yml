@@ -11,11 +11,21 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install databento pandas numpy requests yfinance matplotlib
+      - uses: actions/cache/restore@v4
+        with:
+          path: bt_cache
+          key: bt-data-${{ github.run_id }}
+          restore-keys: bt-data-
       - run: python -u backtest.py
         env:
           DATABENTO_API_KEY: ${{ secrets.DATABENTO_API_KEY }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: bt_cache
+          key: bt-data-${{ github.run_id }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
