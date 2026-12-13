@@ -1,0 +1,27 @@
+name: enrich-backtest
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install databento pandas numpy
+      - name: Order flow ustunlarini to'ldirish
+        run: python enrich_backtest.py backtest_signals.csv
+        env:
+          DATABENTO_API_KEY: ${{ secrets.DATABENTO_API_KEY }}
+          AUTO_YES: "1"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backtest_signals_flow
+          path: backtest_signals_flow.csv
