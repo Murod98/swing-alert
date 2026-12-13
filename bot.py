@@ -1,58 +1,42 @@
-"""ICT daily templates: Telegram alert + backtest (soddalashtirilgan qoidalar)."""
+"""D1 bias + D1 50% -> H4 sham yopiladi -> H1 MSS -> kirish, target D1 high/low.
+Rejimlar: live (Telegram signal), backtest, test."""
 import os, sys, json
 from datetime import timedelta
 import pandas as pd
 import requests
 
-# Juftliklar: nom -> Yahoo Finance belgisi (XAUUSD uchun oltin fyuchersi)
-PAIRS = {"EURUSD": "EURUSD=X", "GBPUSD": "GBPUSD=X", "XAUUSD": "GC=F"}
+PAIRS = {"EURUSD": "EURUSD=X", "GBPUSD": "GBPUSD=X", "USDJPY": "USDJPY=X",
+         "USDCAD": "USDCAD=X", "USDCHF": "USDCHF=X", "NAS100": "NQ=F", "XAUUSD": "GC=F"}
+SPREAD = {"EURUSD": 0.0001, "GBPUSD": 0.00013, "USDJPY": 0.012, "USDCAD": 0.00015,
+          "USDCHF": 0.00015, "NAS100": 2.0, "XAUUSD": 0.4}  # taxminiy
 NY, TK = "America/New_York", "Asia/Tashkent"
-RR = 2.0      # take profit = 2 x risk
-SWING = 3     # MSS: oxirgi 3 ta shamning high/low'i
+D1_SWING = 2       # D1 swing: chap va o'ngda 2 tadan sham
+H1_SWING = 2       # MSS uchun H1 swing
+MIN_RR = 1.0       # targetgacha kamida 1R bo'lsin
+MAX_DAYS = 20      # SL/TP tegmasa, shuncha kundan keyin yopiladi
 STATE = "ict_state.json"
-HTF_SWING = 2  # D1/H4 swing: chap va o'ngda 2 tadan sham
-LIVE_FILTER = ("D1",)   # Telegram signallari filtri: ("D1",), ("H4",) yoki ("D1", "H4")
-VARIANTS = {"filtrsiz": (), "D1": ("D1",), "H4": ("H4",), "D1+H4": ("D1", "H4")}
+H1 = timedelta(hours=1)
 
-def load(symbol):
+def fetch(symbol, period, interval):
     import yfinance as yf
-    df = yf.download(symbol, period="60d", interval="15m", progress=False, auto_adjust=False)
+    df = yf.download(symbol, period=period, interval=interval, progress=False, auto_adjust=False)
     if df.empty:
-        raise RuntimeError(f"{symbol}: ma'lumot kelmadi")
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-    df = df[["Open", "High", "Low", "Close"]].dropna()
-    df.index = df.index.tz_convert(NY)
-    # faqat yopilgan shamlar
-    return df[df.index + timedelta(minutes=15) <= pd.Timestamp.now(tz=NY)]
-
-def load_d1(symbol):
-    import yfinance as yf
-    df = yf.download(symbol, period="1y", interval="1d", progress=False, auto_adjust=False)
-    if df.empty:
-        raise RuntimeError(f"{symbol}: D1 ma'lumot kelmadi")
+        raise RuntimeError(f"{symbol} {interval}: ma'lumot kelmadi")
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
     return df[["Open", "High", "Low", "Close"]].dropna()
 
-def load_h4(symbol):
-    """H1 dan H4 shamlar yasaydi; shamlar Nyu-York 17:00 dan boshlanadi (TradingView kabi)."""
-    import yfinance as yf
-    df = yf.download(symbol, period="200d", interval="1h", progress=False, auto_adjust=False)
-    if df.empty:
-        raise RuntimeError(f"{symbol}: H1 ma'lumot kelmadi")
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-    df = df[["Open", "High", "Low", "Close"]].dropna()
-    df.index = df.index.tz_convert(NY).tz_localize(None) + timedelta(hours=7)
-    h4 = df.resample("4h").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()
-    h4.index = h4.index - timedelta(hours=7)
-    return h4
+def load_h1(symbol):
+    """Indeks: Nyu-York vaqti (tz'siz), faqat yopilgan shamlar."""
+    df = fetch(symbol, "720d", "1h")
+    df.index = df.index.tz_convert(NY).tz_localize(None)
+    now = pd.Timestamp.now(tz=NY).tz_localize(None)
+    return df[df.index + H1 <= now]
 
-def context(d):
-    """Berilgan (yopilgan) shamlar bo'yicha: (bias, 50% daraja)."""
-    H, L, C, n = d.High.values, d.Low.values, d.Close.values, HTF_SWING
-    bias, sh, sl = 0, None, None            # sh, sl: oxirgi tasdiqlangan swing indekslari
+def d1_levels(d):
+    """Yopilgan D1 shamlar bo'yicha: (bias, 50% daraja, target = D1 low yoki high)."""
+    H, L, C, n = d.High.values, d.Low.values, d.Close.values, D1_SWING
+    bias, sh, sl = 0, None, None
     for i in range(2 * n, len(d)):
         j = i - n
         if H[j] == H[j - n:i + 1].max():
@@ -64,145 +48,75 @@ def context(d):
         elif sl is not None and C[i] < L[sl]:
             bias = -1
     if bias == 0 or sh is None or sl is None:
-        return 0, None
-    if bias == 1:      # swing low dan hozirgacha bo'lgan diapazon
+        return 0, None, None
+    if bias == 1:
         lo, hi = L[sl], H[sl:].max()
-    else:              # swing high dan hozirgacha
-        hi, lo = H[sh], L[sh:].min()
-    return bias, (hi + lo) / 2
+        return bias, (hi + lo) / 2, hi
+    hi, lo = H[sh], L[sh:].min()
+    return bias, (hi + lo) / 2, lo
 
-def make_filter(frames, d1, h4, day):
-    """Faqat signal vaqtigacha yopilgan D1/H4 shamlar ishlatiladi."""
-    if not frames:
-        return None
-    d1_ctx = context(d1[d1.index.date < day]) if "D1" in frames else None
-    def ok(side, price, when):
-        if d1_ctx is not None and not allowed(side, price, d1_ctx):
-            return False
-        if "H4" in frames:
-            now = when.tz_convert(NY).tz_localize(None)
-            closed = h4[h4.index + timedelta(hours=4) <= now]
-            if not allowed(side, price, context(closed)):
-                return False
-        return True
-    return ok
+def h4_end(t):
+    """t turgan H4 shamning yopilish vaqti (H4 NY 17:00 dan boshlanadi)."""
+    s = t + timedelta(hours=7)
+    return s.floor("4h") + timedelta(hours=4) - timedelta(hours=7)
 
-def allowed(side, price, ctx):
-    bias, eq = ctx
-    if side == "BUY":
-        return bias == 1 and price < eq
-    return bias == -1 and price > eq
-
-def days(df):
-    # savdo kuni 20:00 NY (Osiyo) dan boshlanadi
-    key = (df.index.tz_localize(None) + timedelta(hours=4)).date
-    for d, g in df.groupby(key):
-        if d.weekday() < 5:
-            yield d, g
-
-def part(g, start, end):
-    h = g.index.hour
-    mask = (h >= start) & (h < end) if start < end else (h >= start) | (h < end)
-    return g[mask]
-
-def find_signals(g, ok=None):
-    """Har killzone'da: Osiyo likvidligi olinadi -> MSS -> kirish. Kelajakka qaralmaydi."""
-    asia = part(g, 20, 0)
-    if len(asia) < 8:
-        return []
-    ah, al = asia.High.max(), asia.Low.min()
-    out = []
-    for zone, s, e in (("London", 2, 5), ("New York", 7, 10)):
-        kz = part(g, s, e)
-        if kz.empty:
-            continue
-        for t in kz.index:
-            i = g.index.get_loc(t)
-            seen = g.loc[kz.index[0]:t]
-            prev = g.iloc[max(0, i - SWING):i]
-            c = g.Close.iloc[i]
-            low_swept, high_swept = seen.Low.min() < al, seen.High.max() > ah
-            if low_swept == high_swept:      # hech biri yoki ikkalasi ham
-                continue
-            if low_swept and c > al and c > prev.High.max():
-                side, sl = "BUY", seen.Low.min()
-            elif high_swept and c < ah and c < prev.Low.min():
-                side, sl = "SELL", seen.High.max()
-            else:
-                continue
-            if ok is not None and not ok(side, c, t + timedelta(minutes=15)):
-                continue
-            tp = c + RR * (c - sl)
-            out.append(dict(zone=zone, time=t + timedelta(minutes=15), side=side,
-                            entry=c, sl=sl, tp=tp))
-            break
-    return out
-
-def classify(g):
-    """Kun yakunida (12:00 NY) qaysi shablon bo'lganini aniqlaydi."""
-    asia, lon, ny = part(g, 20, 0), part(g, 2, 5), part(g, 7, 12)
-    if min(len(asia), len(lon), len(ny)) < 4:
-        return None
-    ah, al = asia.High.max(), asia.Low.min()
-    both = pd.concat([lon, ny])
-    close = ny.Close.iloc[-1]
-    if both.High.max() > ah and both.Low.min() < al and al <= close <= ah:
-        return "Seek and Destroy"
-    lh, ll = lon.High.max(), lon.Low.min()
-    up, down = lon.Close.iloc[-1] > ah, lon.Close.iloc[-1] < al
-    if up:
-        return "Classic Buy Day" if close > lh else "London Swing to Z-Day"
-    if down:
-        return "Classic Sell Day" if close < ll else "London Swing to Z-Day"
-    if close > max(ah, lh):
-        return "Range to NY Open Rally (yuqoriga)"
-    if close < min(al, ll):
-        return "Range to NY Open Rally (pastga)"
-    return "Aniq shablon yo'q"
-
-def result(g, s):
-    after = g[(g.index >= s["time"]) & (g.index.hour < 16)]
-    risk = abs(s["entry"] - s["sl"])
-    sign = 1 if s["side"] == "BUY" else -1
-    for _, c in after.iterrows():
+def outcome(after, side, entry, stop, tp, start):
+    sign = 1 if side == "BUY" else -1
+    limit = start + timedelta(days=MAX_DAYS)
+    for t, c in after.iterrows():
+        if t >= limit:
+            return sign * (c.Open - entry) / abs(entry - stop), t
         # bitta shamda ikkalasi tegsa, SL deb olinadi
-        if (c.Low <= s["sl"]) if sign == 1 else (c.High >= s["sl"]):
-            return -1.0
-        if (c.High >= s["tp"]) if sign == 1 else (c.Low <= s["tp"]):
-            return RR
-    return 0.0 if after.empty else sign * (after.Close.iloc[-1] - s["entry"]) / risk
+        if (c.Low <= stop) if sign == 1 else (c.High >= stop):
+            return -1.0, t
+        if (c.High >= tp) if sign == 1 else (c.Low <= tp):
+            return abs(tp - entry) / abs(entry - stop), t
+    return None, None      # hali ochiq
 
-def report(title, trades):
-    print(f"\n=== {title} ===")
-    print(f"{'filtr':9} {'juftlik':7} savdo winrate  natija   eng katta pasayish")
-    for v in VARIANTS:
-        rows = [t for t in trades if t["variant"] == v]
-        if not rows:
-            print(f"{v:9} signal yo'q"); continue
-        t = pd.DataFrame(rows).sort_values("time")
-        for name, x in [*t.groupby("pair"), ("JAMI", t)]:
-            eq = x.R.cumsum()
-            dd = (eq - eq.cummax().clip(lower=0)).min()
-            print(f"{v:9} {name:7} {len(x):5} {100*(x.R>0).mean():6.1f}% {x.R.sum():+7.2f}R  {dd:7.2f}R")
-
-def backtest():
-    today = pd.Timestamp.now(tz=NY).date()
-    first = today.replace(day=1)
-    start = (first - timedelta(days=1)).replace(day=1)
-    trades, templates = [], []
-    for name, sym in PAIRS.items():
-        d1, h4 = load_d1(sym), load_h4(sym)
-        for d, g in days(load(sym)):
-            if d >= today:   # tugamagan kun
-                continue
-            templates.append(dict(pair=name, date=d, template=classify(g)))
-            for v, frames in VARIANTS.items():
-                for s in find_signals(g, make_filter(frames, d1, h4, d)):
-                    trades.append(dict(variant=v, pair=name, date=d, **s, R=round(result(g, s), 2)))
-    pd.DataFrame(templates).to_csv("templates.csv", index=False)
-    pd.DataFrame(trades).to_csv("trades.csv", index=False)
-    report(f"O'tgan oy {start:%Y-%m}", [t for t in trades if start <= t["date"] < first])
-    report("Mavjud barcha kunlar (~60 kun)", trades)
+def signals(df, d1):
+    H, L, C, T = df.High.values, df.Low.values, df.Close.values, df.index
+    n = H1_SWING
+    cache, out = {}, []
+    sh = sl = None
+    setup = None            # D1 50% ga yetgan pullback
+    busy_until = T[0]
+    for i in range(2 * n, len(df)):
+        j = i - n
+        if H[j] == H[j - n:i + 1].max():
+            sh = H[j]
+        if L[j] == L[j - n:i + 1].min():
+            sl = L[j]
+        day = (T[i] + timedelta(hours=7)).date()     # savdo kuni 17:00 NY da almashadi
+        if day not in cache:
+            cache[day] = d1_levels(d1[d1.index.date < day])
+        bias, eq, target = cache[day]
+        if bias == 0:
+            setup = None
+            continue
+        if setup and setup["bias"] != bias:
+            setup = None
+        if setup is None:
+            touched = (C[i-1] < eq <= H[i]) if bias == -1 else (C[i-1] > eq >= L[i])
+            if touched:
+                setup = dict(bias=bias, ready=h4_end(T[i]), extreme=H[i] if bias == -1 else L[i])
+            continue
+        setup["extreme"] = max(setup["extreme"], H[i]) if bias == -1 else min(setup["extreme"], L[i])
+        close_time = T[i] + H1
+        if close_time <= setup["ready"] or close_time <= busy_until:
+            continue
+        mss = (sl is not None and C[i] < sl) if bias == -1 else (sh is not None and C[i] > sh)
+        if not mss:
+            continue
+        side = "SELL" if bias == -1 else "BUY"
+        entry, stop = C[i], setup["extreme"]
+        setup = None
+        if (stop - entry) * bias >= 0 or (target - entry) * bias < MIN_RR * abs(entry - stop):
+            continue
+        R, end = outcome(df.iloc[i + 1:], side, entry, stop, target, close_time)
+        busy_until = pd.Timestamp.max if R is None else end   # bir juftlikda bitta savdo
+        out.append(dict(time=close_time, side=side, entry=entry, sl=stop, tp=target,
+                        R=None if R is None else round(R, 2)))
+    return out
 
 def send(text):
     r = requests.post(f"https://api.telegram.org/bot{os.environ['TG_TOKEN']}/sendMessage",
@@ -212,30 +126,50 @@ def send(text):
 
 def live():
     sent = json.load(open(STATE)) if os.path.exists(STATE) else []
-    now = pd.Timestamp.now(tz=NY)
+    now = pd.Timestamp.now(tz=NY).tz_localize(None)
     for name, sym in PAIRS.items():
-        all_days = list(days(load(sym)))
-        if not all_days:
-            continue
-        d, g = all_days[-1]
-        if d != (now.tz_localize(None) + timedelta(hours=4)).date():
-            continue
-        ok = make_filter(LIVE_FILTER, load_d1(sym), load_h4(sym), d)
-        for s in find_signals(g, ok):
-            key = f"{d}|{name}|{s['zone']}"
-            if key in sent or now - s["time"] > timedelta(minutes=45):
+        for s in signals(load_h1(sym), fetch(sym, "5y", "1d")):
+            key = f"{name}|{s['time']}"
+            if key in sent or s["R"] is not None or now - s["time"] > timedelta(hours=3):
                 continue
-            f = ".2f" if name == "XAUUSD" else ".5f"
-            send(f"{name} {s['side']} ({s['zone']} killzone)\n"
-                 f"Vaqt: {s['time'].tz_convert(TK):%H:%M} Toshkent\n"
-                 f"Kirish: {s['entry']:{f}}\nSL: {s['sl']:{f}}\nTP: {s['tp']:{f}}\n"
-                 f"Osiyo likvidligi olindi + MSS\n{'+'.join(LIVE_FILTER)} bias + premium/discount mos")
+            f = ".2f" if name in ("XAUUSD", "NAS100") else ".3f" if name == "USDJPY" else ".5f"
+            when = s["time"].tz_localize(NY).tz_convert(TK)
+            rr = abs(s["tp"] - s["entry"]) / abs(s["entry"] - s["sl"])
+            send(f"{name} {s['side']}\n"
+                 f"Signal vaqti: {when:%d.%m %H:%M} Toshkent\n"
+                 f"Kirish: {s['entry']:{f}}\nSL: {s['sl']:{f}}\nTP (D1): {s['tp']:{f}}\nRR 1:{rr:.1f}\n"
+                 f"D1 bias + D1 50% + H1 MSS")
             sent.append(key)
-        key = f"{d}|{name}|template"
-        if now.hour in (12, 13) and key not in sent and classify(g):
-            send(f"{name} {d}: kun shabloni - {classify(g)}")
-            sent.append(key)
-        json.dump(sent[-200:], open(STATE, "w"))
+            json.dump(sent[-200:], open(STATE, "w"))
+    json.dump(sent[-200:], open(STATE, "w"))
+
+def line(name, x):
+    x = x.sort_values("time")
+    eq = x.R.cumsum()
+    dd = (eq - eq.cummax().clip(lower=0)).min()
+    net = x.R.sum() - (x.pair.map(SPREAD) / (x.entry - x.sl).abs()).sum()
+    print(f"{name:8} {len(x):5} {100*(x.R>0).mean():6.1f}% {x.R.sum():+8.2f}R {net:+8.2f}R {dd:8.2f}R")
+
+def backtest():
+    trades = []
+    for name, sym in PAIRS.items():
+        found = [dict(pair=name, **s) for s in signals(load_h1(sym), fetch(sym, "5y", "1d"))
+                 if s["R"] is not None]
+        print(f"{name}: {len(found)} ta savdo")
+        trades += found
+    if not trades:
+        print("Signal topilmadi"); return
+    t = pd.DataFrame(trades)
+    t.to_csv("trades.csv", index=False)
+    print(f"{t.time.min():%Y-%m-%d} - {t.time.max():%Y-%m-%d}")
+    print(f"{'':8} savdo winrate   natija  spread bilan  pasayish")
+    for pair, g in t.groupby("pair"):
+        line(pair, g)
+    line("JAMI", t)
+    for y, g in t.groupby(t.time.dt.year):
+        line(str(y), g)
+    for side, g in t.groupby("side"):
+        line(side, g)
 
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else "live"
