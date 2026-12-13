@@ -20,7 +20,7 @@ jobs:
       - run: pip install -r requirements.txt
       - uses: actions/cache@v4
         with:
-          path: state.json
+          path: ict_state.json
           key: state-${{ github.run_id }}
           restore-keys: state-
       - run: python bot.py ${{ inputs.mode || 'live' }}
