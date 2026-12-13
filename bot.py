@@ -245,5 +245,3 @@ if __name__ == "__main__":
         backtest()
     else:
         live()
-    else:
-        live()
