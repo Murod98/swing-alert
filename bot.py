@@ -10,7 +10,9 @@ NY, TK = "America/New_York", "Asia/Tashkent"
 RR = 2.0      # take profit = 2 x risk
 SWING = 3     # MSS: oxirgi 3 ta shamning high/low'i
 STATE = "ict_state.json"
-D1_SWING = 2  # D1 swing: chap va o'ngda 2 tadan kunlik sham
+HTF_SWING = 2  # D1/H4 swing: chap va o'ngda 2 tadan sham
+LIVE_FILTER = ("D1",)   # Telegram signallari filtri: ("D1",), ("H4",) yoki ("D1", "H4")
+VARIANTS = {"filtrsiz": (), "D1": ("D1",), "H4": ("H4",), "D1+H4": ("D1", "H4")}
 
 def load(symbol):
     import yfinance as yf
@@ -33,10 +35,23 @@ def load_d1(symbol):
         df.columns = df.columns.get_level_values(0)
     return df[["Open", "High", "Low", "Close"]].dropna()
 
-def d1_context(d1, day):
-    """Faqat 'day' dan oldingi (yopilgan) kunlik shamlar. Qaytadi: (bias, 50% daraja)."""
-    d = d1[d1.index.date < day]
-    H, L, C, n = d.High.values, d.Low.values, d.Close.values, D1_SWING
+def load_h4(symbol):
+    """H1 dan H4 shamlar yasaydi; shamlar Nyu-York 17:00 dan boshlanadi (TradingView kabi)."""
+    import yfinance as yf
+    df = yf.download(symbol, period="200d", interval="1h", progress=False, auto_adjust=False)
+    if df.empty:
+        raise RuntimeError(f"{symbol}: H1 ma'lumot kelmadi")
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    df = df[["Open", "High", "Low", "Close"]].dropna()
+    df.index = df.index.tz_convert(NY).tz_localize(None) + timedelta(hours=7)
+    h4 = df.resample("4h").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()
+    h4.index = h4.index - timedelta(hours=7)
+    return h4
+
+def context(d):
+    """Berilgan (yopilgan) shamlar bo'yicha: (bias, 50% daraja)."""
+    H, L, C, n = d.High.values, d.Low.values, d.Close.values, HTF_SWING
     bias, sh, sl = 0, None, None            # sh, sl: oxirgi tasdiqlangan swing indekslari
     for i in range(2 * n, len(d)):
         j = i - n
@@ -56,6 +71,22 @@ def d1_context(d1, day):
         hi, lo = H[sh], L[sh:].min()
     return bias, (hi + lo) / 2
 
+def make_filter(frames, d1, h4, day):
+    """Faqat signal vaqtigacha yopilgan D1/H4 shamlar ishlatiladi."""
+    if not frames:
+        return None
+    d1_ctx = context(d1[d1.index.date < day]) if "D1" in frames else None
+    def ok(side, price, when):
+        if d1_ctx is not None and not allowed(side, price, d1_ctx):
+            return False
+        if "H4" in frames:
+            now = when.tz_convert(NY).tz_localize(None)
+            closed = h4[h4.index + timedelta(hours=4) <= now]
+            if not allowed(side, price, context(closed)):
+                return False
+        return True
+    return ok
+
 def allowed(side, price, ctx):
     bias, eq = ctx
     if side == "BUY":
@@ -74,7 +105,7 @@ def part(g, start, end):
     mask = (h >= start) & (h < end) if start < end else (h >= start) | (h < end)
     return g[mask]
 
-def find_signals(g, ctx=None):
+def find_signals(g, ok=None):
     """Har killzone'da: Osiyo likvidligi olinadi -> MSS -> kirish. Kelajakka qaralmaydi."""
     asia = part(g, 20, 0)
     if len(asia) < 8:
@@ -99,7 +130,7 @@ def find_signals(g, ctx=None):
                 side, sl = "SELL", seen.High.max()
             else:
                 continue
-            if ctx is not None and not allowed(side, c, ctx):
+            if ok is not None and not ok(side, c, t + timedelta(minutes=15)):
                 continue
             tp = c + RR * (c - sl)
             out.append(dict(zone=zone, time=t + timedelta(minutes=15), side=side,
@@ -143,37 +174,35 @@ def result(g, s):
 
 def report(title, trades):
     print(f"\n=== {title} ===")
-    if not trades:
-        print("Signal topilmadi"); return
-    t = pd.DataFrame(trades).sort_values("time")
-    for name, x in [*t.groupby("pair"), ("JAMI", t)]:
-        eq = x.R.cumsum()
-        dd = (eq - eq.cummax().clip(lower=0)).min()
-        print(f"{name:7} savdo: {len(x):3}  winrate: {100*(x.R>0).mean():5.1f}%  "
-              f"natija: {x.R.sum():+.2f}R  eng katta pasayish: {dd:.2f}R")
+    print(f"{'filtr':9} {'juftlik':7} savdo winrate  natija   eng katta pasayish")
+    for v in VARIANTS:
+        rows = [t for t in trades if t["variant"] == v]
+        if not rows:
+            print(f"{v:9} signal yo'q"); continue
+        t = pd.DataFrame(rows).sort_values("time")
+        for name, x in [*t.groupby("pair"), ("JAMI", t)]:
+            eq = x.R.cumsum()
+            dd = (eq - eq.cummax().clip(lower=0)).min()
+            print(f"{v:9} {name:7} {len(x):5} {100*(x.R>0).mean():6.1f}% {x.R.sum():+7.2f}R  {dd:7.2f}R")
 
 def backtest():
-    first = pd.Timestamp.now(tz=NY).date().replace(day=1)
+    today = pd.Timestamp.now(tz=NY).date()
+    first = today.replace(day=1)
     start = (first - timedelta(days=1)).replace(day=1)
-    plain, filtered, templates = [], [], []
+    trades, templates = [], []
     for name, sym in PAIRS.items():
-        d1 = load_d1(sym)
+        d1, h4 = load_d1(sym), load_h4(sym)
         for d, g in days(load(sym)):
-            if d >= pd.Timestamp.now(tz=NY).date():   # tugamagan kun
+            if d >= today:   # tugamagan kun
                 continue
             templates.append(dict(pair=name, date=d, template=classify(g)))
-            ctx = d1_context(d1, d)
-            for out, c in ((plain, None), (filtered, ctx)):
-                for s in find_signals(g, c):
-                    out.append(dict(pair=name, date=d, bias=ctx[0], **s, R=round(result(g, s), 2)))
+            for v, frames in VARIANTS.items():
+                for s in find_signals(g, make_filter(frames, d1, h4, d)):
+                    trades.append(dict(variant=v, pair=name, date=d, **s, R=round(result(g, s), 2)))
     pd.DataFrame(templates).to_csv("templates.csv", index=False)
-    pd.DataFrame(plain).to_csv("trades.csv", index=False)
-    pd.DataFrame(filtered).to_csv("trades_filtered.csv", index=False)
-    month = lambda x: [t for t in x if start <= t["date"] < first]
-    report(f"O'tgan oy {start:%Y-%m}: filtrsiz", month(plain))
-    report(f"O'tgan oy {start:%Y-%m}: D1 bias + 50%", month(filtered))
-    report("Mavjud barcha kunlar (~60 kun): filtrsiz", plain)
-    report("Mavjud barcha kunlar (~60 kun): D1 bias + 50%", filtered)
+    pd.DataFrame(trades).to_csv("trades.csv", index=False)
+    report(f"O'tgan oy {start:%Y-%m}", [t for t in trades if start <= t["date"] < first])
+    report("Mavjud barcha kunlar (~60 kun)", trades)
 
 def send(text):
     r = requests.post(f"https://api.telegram.org/bot{os.environ['TG_TOKEN']}/sendMessage",
@@ -191,7 +220,8 @@ def live():
         d, g = all_days[-1]
         if d != (now.tz_localize(None) + timedelta(hours=4)).date():
             continue
-        for s in find_signals(g, d1_context(load_d1(sym), d)):
+        ok = make_filter(LIVE_FILTER, load_d1(sym), load_h4(sym), d)
+        for s in find_signals(g, ok):
             key = f"{d}|{name}|{s['zone']}"
             if key in sent or now - s["time"] > timedelta(minutes=45):
                 continue
@@ -199,7 +229,7 @@ def live():
             send(f"{name} {s['side']} ({s['zone']} killzone)\n"
                  f"Vaqt: {s['time'].tz_convert(TK):%H:%M} Toshkent\n"
                  f"Kirish: {s['entry']:{f}}\nSL: {s['sl']:{f}}\nTP: {s['tp']:{f}}\n"
-                 f"Osiyo likvidligi olindi + MSS\nD1 bias + premium/discount mos")
+                 f"Osiyo likvidligi olindi + MSS\n{'+'.join(LIVE_FILTER)} bias + premium/discount mos")
             sent.append(key)
         key = f"{d}|{name}|template"
         if now.hour in (12, 13) and key not in sent and classify(g):
@@ -213,5 +243,7 @@ if __name__ == "__main__":
         send("Test: ICT bot ishlayapti")
     elif mode == "backtest":
         backtest()
+    else:
+        live()
     else:
         live()
