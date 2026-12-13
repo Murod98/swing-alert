@@ -9,7 +9,7 @@ PAIRS = {"EURUSD": "EURUSD=X", "GBPUSD": "GBPUSD=X", "XAUUSD": "GC=F"}
 NY, TK = "America/New_York", "Asia/Tashkent"
 RR = 2.0      # take profit = 2 x risk
 SWING = 3     # MSS: oxirgi 3 ta shamning high/low'i
-STATE = "state.json"
+STATE = "ict_state.json"
 
 def load(symbol):
     import yfinance as yf
