@@ -1,0 +1,34 @@
+name: ICT bot
+on:
+  schedule:
+    - cron: "2,17,32,47 6-18 * * 1-5"   # UTC
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "test / backtest / live"
+        type: choice
+        options: [test, backtest, live]
+        default: test
+concurrency: ict-bot
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -r requirements.txt
+      - uses: actions/cache@v4
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}
+          restore-keys: state-
+      - run: python bot.py ${{ inputs.mode || 'live' }}
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+      - uses: actions/upload-artifact@v4
+        if: inputs.mode == 'backtest'
+        with:
+          name: backtest
+          path: "*.csv"
