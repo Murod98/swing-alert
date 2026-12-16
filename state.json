@@ -352,7 +352,7 @@
   "EURUSD": "sell",
   "GBPUSD": "sell",
   "USDCAD": "buy",
-  "USDJPY": "sell"
+  "USDJPY": "buy"
  },
  "pending": [],
  "fails": {
