@@ -347,7 +347,7 @@
   "EURUSD|H4|OB|bear|2026-12-16 10:00:00+00:00"
  ],
  "trend": {
-  "NAS100": "sell",
+  "NAS100": "buy",
   "XAUUSD": "sell",
   "EURUSD": "sell",
   "GBPUSD": "sell",
